@@ -400,13 +400,24 @@ void TsCase::init_order_channels() {
     ch->oms_header.vendor = (oms::Vendor)found_vendor;
     ch->oms_header.market = (oms::Market)found_market;
     string_to_char_array(real, ch->oms_header.account_id);
+    // 下单通道(2026-10-08 定, 写死不走配置): 币安合约下单走 HTTP(REST),
+    // 其它 venue(币安现货 / bitget / okx ...)下单走 ws-api(pandora 默认,
+    // header transport_protocol=DEFAULT)。撤单一律 ws-api —— pandora 的
+    // OrderManager::cancelOrder(oid) 自建 header, 用它自己的默认
+    // transport(DEFAULT=WS), 与这里下单用的通道无关, 所以不用单独设置。
+    if (found_vendor == (int)Exchange::Vendor::BINANCE &&
+        ch->oms_header.market == oms::Market::LINEAR)
+      ch->oms_header.transport_protocol = oms::TransportProtocol::HTTP;
     ch->src_reader.connect();
     ch->rsp_writer.connect();
     order_channels_[virt] = ch;
     real2virts_[real].push_back(virt);
     INFO("order channel virt:{} real:{} /order_src_{} /order_rsp_{} "
-         "vendor:{} market:{}",
-         virt, real, virt, virt, found_vendor, found_market);
+         "vendor:{} market:{} new_order_via:{} cancel_via:ws",
+         virt, real, virt, virt, found_vendor, found_market,
+         ch->oms_header.transport_protocol == oms::TransportProtocol::HTTP
+             ? "http"
+             : "ws");
   }
   if (order_channels_.empty())
     WARNING("account_ids 为空, order channel disabled");
