@@ -6,6 +6,7 @@
 
 #include "ts_case.h"
 
+#include "oms/error_code.h" // OMS_ERRNO_* 内部统一错误码
 #include "utils/config_helper.h"
 #include "utils/misc.h"
 #include <algorithm>
@@ -373,7 +374,10 @@ void TsCase::init_order_channels() {
     if (vit == virt2real_.end())
       TW("account_ids: {} 不在 account_map 里", virt);
     const std::string &real = vit->second;
-    // 在 cfg 可交易 venue 里找物理账号, 取其 vendor/market
+    // 账户类型(um/spot)决定目标 market; 在 cfg 可交易 venue 里找
+    // market 匹配且 accounts 含该物理账号的 venue, 取其 vendor。同一物理账号
+    // 可同时出现在 LINEAR 与 SPOT 两个 venue 下(同一把 key 两种权限)。
+    const int want_market = (int)virt2market_.at(virt);
     int found_vendor = -1, found_market = -1;
     for (int i = 0; i < venues.getLength() && found_vendor < 0; i++) {
       const auto &venue = venues[i];
@@ -381,19 +385,24 @@ void TsCase::init_order_channels() {
       venue.lookupValue("restrict_type", restrict_type);
       if (restrict_type >= 2)
         continue; // OMS 被禁的 venue 不能承载下单通道
+      const int market = venue["market"];
+      if (market != want_market)
+        continue;
       const auto &accounts = venue["accounts"];
       for (int j = 0; j < accounts.getLength(); j++) {
         const char *acc_c = accounts[j]["account_id"];
         if (real == acc_c) {
           found_vendor = venue["vendor"];
-          found_market = venue["market"];
+          found_market = market;
           break;
         }
       }
     }
     if (found_vendor < 0)
-      TW("account_ids: {} -> {} 不在任何可交易 venue 的 accounts 里", virt,
-         real);
+      TW("account_ids: {} -> {} 不在任何 market={}({}) 的可交易 venue 的 "
+         "accounts 里(cfg 该 venue 的 accounts 要列出真实账号 {})",
+         virt, real, want_market,
+         want_market == (int)Exchange::Market::SPOT ? "spot" : "um", real);
     if (order_channels_.count(virt))
       TW("duplicated account_id:{} in account_ids", virt);
     auto *ch = new OrderChannel(this, virt);
@@ -411,10 +420,12 @@ void TsCase::init_order_channels() {
     ch->src_reader.connect();
     ch->rsp_writer.connect();
     order_channels_[virt] = ch;
-    real2virts_[real].push_back(virt);
-    INFO("order channel virt:{} real:{} /order_src_{} /order_rsp_{} "
+    real2virts_[venue_key(found_vendor, found_market, real)].push_back(virt);
+    INFO("order channel virt:{} real:{} type:{} /order_src_{} /order_rsp_{} "
          "vendor:{} market:{} new_order_via:{} cancel_via:ws",
-         virt, real, virt, virt, found_vendor, found_market,
+         virt, real,
+         found_market == (int)Exchange::Market::SPOT ? "spot" : "um", virt,
+         virt, found_vendor, found_market,
          ch->oms_header.transport_protocol == oms::TransportProtocol::HTTP
              ? "http"
              : "ws");
@@ -423,9 +434,11 @@ void TsCase::init_order_channels() {
     WARNING("account_ids 为空, order channel disabled");
 }
 
-// account_map.csv: 每行 "logical_account_id,physical_account"; '#' 开头与
-// 表头行跳过。全局公共翻译表, 只查表不校验(与 cfg 的交叉检查在
-// init_order_channels 按 account_ids 逐个做)。
+// account_map.csv: 每行 "logical_account_id,physical_account[,type]"; '#' 开头
+// 与表头行跳过。type 缺省 um(合约, LINEAR), 可为 spot(现货, SPOT); 其它值(含
+// 尚未支持的 margin)TW。全局公共翻译表, 只查表不校验(与 cfg 的交叉检查在
+// init_order_channels 按 account_ids 逐个做)。infra-core 的 shell 脚本只取
+// 前两列($1==id{print $2}), 第 3 列对它们透明。
 void TsCase::load_account_map(const ConfigFileParser &parser) {
   const auto path =
       parser.get<std::string>("client", "account_map_file");
@@ -444,14 +457,33 @@ void TsCase::load_account_map(const ConfigFileParser &parser) {
     if (comma == std::string::npos)
       TW("account_map_file bad line: '{}'", s);
     const std::string virt = s.substr(0, comma);
-    const std::string real = s.substr(comma + 1);
+    std::string real = s.substr(comma + 1);
+    std::string type = "um";
+    const auto comma2 = real.find(',');
+    if (comma2 != std::string::npos) {
+      type = real.substr(comma2 + 1);
+      real = real.substr(0, comma2);
+      while (!type.empty() && type.back() == ' ')
+        type.pop_back();
+      if (type.empty())
+        type = "um";
+    }
     if (virt == "account_id" || virt == "virtual_account_id") // 表头
       continue;
     if (virt.empty() || real.empty())
       TW("account_map_file bad line: '{}'", s);
     if (virt2real_.count(virt))
       TW("account_map_file duplicated account_id: {}", virt);
+    Exchange::Market market;
+    if (type == "um")
+      market = Exchange::Market::LINEAR;
+    else if (type == "spot")
+      market = Exchange::Market::SPOT;
+    else
+      TW("account_map_file account_id {} type '{}' 不支持(只认 um/spot)", virt,
+         type);
     virt2real_[virt] = real;
+    virt2market_[virt] = market;
   }
   fclose(f);
   INFO("account_map: {} entries loaded from {}", virt2real_.size(), path);
@@ -546,12 +578,16 @@ void TsCase::on_order_msg(OrderChannel &ch, const void *data) {
   }
 }
 
-// 回报广播: OMS ResponseHeader 里的是真实账号 —— 映射表里有它就发给全部
-// 关联的虚拟 account_id 通道(各通道独立 seqnum); 没有则按原名直发(旧行为)。
+// 回报广播: OMS ResponseHeader 里的是真实账号 + venue(vendor/market) ——
+// 映射表里有 "<vendor>:<market>:<账号>" 就发给全部关联的虚拟 account_id 通道
+// (各通道独立 seqnum); 没有则按账号原名直发(旧行为, 直连账号)。按 venue 分开
+// 是因为同一真实账号的 um/spot 通道回报不能互串。
 // 策略侧按 oid(订单类)/sid(FILL/仓位)自行识别归属, 见 libnst TraderBase。
-void TsCase::broadcast_rsp(const std::string &real_account, uint8_t type,
+void TsCase::broadcast_rsp(const oms::ResponseHeader &header, uint8_t type,
                            const void *body, size_t body_len) {
-  const auto it = real2virts_.find(real_account);
+  const std::string real_account = account_str(header);
+  const auto it = real2virts_.find(
+      venue_key((int)header.vendor, (int)header.market, real_account));
   if (it == real2virts_.end()) {
     send_rsp(real_account, type, body, body_len);
     return;
@@ -579,13 +615,13 @@ void TsCase::send_rsp(const std::string &account_id, uint8_t type,
 void TsCase::onOrderAcked(const oms::ResponseHeader &header,
                           const oms::OrderUpdate &msg) {
   shm::Ack ack = {msg.client_order_id, id_to_u64(msg.order_id), rsp_us(header)};
-  broadcast_rsp(account_str(header), enums::EventType::ACK, &ack, sizeof(ack));
+  broadcast_rsp(header,enums::EventType::ACK, &ack, sizeof(ack));
 }
 
 void TsCase::onOrderCanceled(const oms::ResponseHeader &header,
                              const oms::OrderUpdate &msg) {
   shm::Canceled cxl = {msg.client_order_id, rsp_us(header)};
-  broadcast_rsp(account_str(header), enums::EventType::CANCELED, &cxl,
+  broadcast_rsp(header,enums::EventType::CANCELED, &cxl,
            sizeof(cxl));
 }
 
@@ -593,7 +629,7 @@ void TsCase::onOrderExpired(const oms::ResponseHeader &header,
                             const oms::OrderUpdate &msg) {
   // 与 uc-mm 一致: EXPIRED 按 CANCELED 处理
   shm::Canceled cxl = {msg.client_order_id, rsp_us(header)};
-  broadcast_rsp(account_str(header), enums::EventType::CANCELED, &cxl,
+  broadcast_rsp(header,enums::EventType::CANCELED, &cxl,
            sizeof(cxl));
 }
 
@@ -618,7 +654,7 @@ void TsCase::onOrderFilled(const oms::ResponseHeader &header,
   const auto sit = oms_symbol_to_sid_.find(fmt::format(
       "{}:{}:{}", (int)header.vendor, (int)header.market, fsym));
   fill.sid = sit == oms_symbol_to_sid_.end() ? 1 : sit->second;
-  broadcast_rsp(account_str(header), enums::EventType::FILL, &fill, sizeof(fill));
+  broadcast_rsp(header,enums::EventType::FILL, &fill, sizeof(fill));
 }
 
 void TsCase::onOrderRejected(const oms::ResponseHeader &header,
@@ -628,7 +664,11 @@ void TsCase::onOrderRejected(const oms::ResponseHeader &header,
   // 区分"被拒"与"无错误"。已映射的按 pandora 内部统一码(交易所无关)优先。
   shm::OrderReject rej = {msg.client_order_id, enums::ErrorCode::MKT_REJECT,
                           rsp_us(header)};
-  if (msg.exchange_error_code == -5022) // GTX post-only 被吃, 预期行为不打日志
+  // GTX post-only 被吃, 预期行为不打日志。优先用 pandora 的内部统一码
+  // OMS_ERRNO_POST_ONLY_REJECT(-3010, 交易所无关: 合约 -5022 / 现货 LIMIT_MAKER
+  // -2010 都归到它); 保留 -5022 兼容未映射到内部码的旧版 pandora。
+  if (msg.internal_error_code == oms::OMS_ERRNO_POST_ONLY_REJECT ||
+      msg.exchange_error_code == -5022)
     rej.reason = enums::ErrorCode::MKT_REJECT_FAIL_EXECUTED_AS_MAKER;
   else {
     ERROR("account:{} new order[{}] reject: internal ec:{} exchange ec:{} "
@@ -644,16 +684,17 @@ void TsCase::onOrderRejected(const oms::ResponseHeader &header,
     else if (msg.exchange_error_code == -1008)
       rej.reason = enums::ErrorCode::MKT_REJECT_MARKET_DOWN;
   }
-  broadcast_rsp(account_str(header), enums::EventType::ORDER_REJECT, &rej,
+  broadcast_rsp(header,enums::EventType::ORDER_REJECT, &rej,
            sizeof(rej));
 }
 
 void TsCase::onPositionUpdate(oms::PositionUpdate *resp) {
   // resp->header.size = positions 字节数(见 oms/msg.h 注释), 逐条转发。
   // universe 之外的 symbol(账户里其他持仓)直接跳过, 不打日志避免刷屏。
+  // 仓位推送只来自 LINEAR(合约) executor; broadcast_rsp 按 venue 路由, 不会
+  // 进同一账号的 spot 通道(现货没有仓位概念, 不广播)。
   const auto &header = resp->header;
   const int n = header.size / (int)sizeof(oms::PositionInfo);
-  const std::string acc = account_str(header);
   for (int i = 0; i < n; i++) {
     const auto &p = resp->positions[i];
     std::string sym(p.symbol, strnlen(p.symbol, sizeof(p.symbol)));
@@ -664,7 +705,7 @@ void TsCase::onPositionUpdate(oms::PositionUpdate *resp) {
       continue;
     const double pos = static_cast<double>(p.position_amt);
     shm::PositionUpdate pu = {it->second, pos};
-    broadcast_rsp(acc, enums::EventType::POSITION_UPDATE, &pu, sizeof(pu));
+    broadcast_rsp(header, enums::EventType::POSITION_UPDATE, &pu, sizeof(pu));
     // 仓位推送频率很高(每笔成交/每次结算都推), 逐条打日志会淹没 ts.log;
     // 策略侧收到后自己会做对账并在不一致时告警, 这里不再打。
     // INFO("position update account:{} {} sid:{} pos:{}", acc, sym,
@@ -691,7 +732,7 @@ void TsCase::onCancelRejected(const oms::ResponseHeader &header,
           msg.exchange_error_code, msg.internal_error_msg,
           msg.exchange_error_msg);
   }
-  broadcast_rsp(account_str(header), enums::EventType::CANCEL_REJECT, &rej,
+  broadcast_rsp(header,enums::EventType::CANCEL_REJECT, &rej,
            sizeof(rej));
 }
 

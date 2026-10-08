@@ -105,7 +105,7 @@ private:
                 size_t body_len);
   // OMS 回报头里是真实 account: 广播给映射到它的全部虚拟 account_id 通道;
   // 未映射的账号退化为单通道直发(旧行为)。
-  void broadcast_rsp(const std::string &real_account, uint8_t type,
+  void broadcast_rsp(const oms::ResponseHeader &header, uint8_t type,
                      const void *body, size_t body_len);
 
   void write_quote(size_t cid, uint8_t type, double price, double qty,
@@ -148,9 +148,19 @@ private:
   // 纯翻译表, 不做与 cfg 的交叉校验。本实例实际服务哪些逻辑 id 由
   // [client] account_ids= 决定(served_account_ids_)。
   std::map<std::string, std::string> virt2real_;
+  // 逻辑 account_id -> 账户类型(account_map.csv 第 3 列 type, 缺省 um):
+  // um -> Market::LINEAR, spot -> Market::SPOT; 其它(含 margin)TW。同一真实账号
+  // 可同时有 "001"(um) 与 "001_spot"(spot) 两个逻辑 id, 分别走不同 venue。
+  std::map<std::string, Exchange::Market> virt2market_;
   std::vector<std::string> served_account_ids_;
-  // 只含本实例服务的 id: 物理 account -> 关联逻辑 id 列表(回报广播用)
+  // 只含本实例服务的 id: "<vendor>:<market>:<物理 account>" -> 关联逻辑 id 列表
+  // (回报广播用)。键必须带 venue: 同一物理账号的 um 与 spot 通道共用 account
+  // 字符串, 只按账号广播会把 LINEAR 的 ACK/CANCELED/仓位推送发进 spot 通道
+  // (hft 两边 oid 都从 0 起, 会串单)。
   std::map<std::string, std::vector<std::string>> real2virts_;
+  static std::string venue_key(int vendor, int market, const std::string &real) {
+    return std::to_string(vendor) + ":" + std::to_string(market) + ":" + real;
+  }
   std::vector<std::string> oms_symbol_names_; // 按 cid, "btc-usdt" 形式
   // 反查表: "<vendor>:<market>:<oms symbol>" -> sid, 供 onPositionUpdate 把
   // 交易所 symbol 翻译回 shm sid。key 必须带 venue —— 同一交易对的 PERP 与
