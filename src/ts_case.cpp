@@ -568,7 +568,10 @@ void TsCase::on_order_msg(OrderChannel &ch, const void *data) {
                     : req->order_type == enums::OrderType::RPI
                         ? oms::OrderTif::RPI
                         : oms::OrderTif::GTC;
-    if (req->reduce_only)
+    // reduce_only 只对合约有意义; 现货(SPOT venue)没有 reduceOnly 参数, 策略
+    // close_only 模式发的"reduce-only 平仓单"在现货上就是普通反向单, 这里不透传
+    // 该选项(透传的话 executor 可能把 reduceOnly 发给交易所被 -1104 拒掉)。
+    if (req->reduce_only && ch.oms_header.market == oms::Market::LINEAR)
       oms_order.option_type |= oms::REQ_OPTION_REDUCE_ONLY_ORDER;
     // req->recv_window_ms: 目前 pandora 下单不设置 recv_window, 只透传不使用
     oms.sendOrder(&ch.oms_header, &oms_order);
