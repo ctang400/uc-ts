@@ -153,10 +153,10 @@ private:
   // 可同时有 "001"(um) 与 "001_spot"(spot) 两个逻辑 id, 分别走不同 venue。
   std::map<std::string, Exchange::Market> virt2market_;
   std::vector<std::string> served_account_ids_;
-  // [client] binance_um_send_via_http (默认 false): 币安合约下单走 HTTP(REST)
-  // 还是 ws-api。撤单一律 ws-api, 不受此开关影响。2026-10-08 实测 pandora
-  // (fce2b83) 每账号只建一条 HTTP 会话, 被对端关闭时整批拒单, 故默认关。
-  bool binance_um_send_via_http_ = false;
+  // [client] binance_um_send_via_http (默认 true): 币安合约下单走 HTTP(REST)
+  // 还是 ws-api。撤单一律 ws-api, 不受此开关影响。ini 写 false 可切回 ws 下单
+  // (2026-10-08 曾因 pandora HTTP 会话被对端关闭时整批拒单临时切回过)。
+  bool binance_um_send_via_http_ = true;
   // 只含本实例服务的 id: "<vendor>:<market>:<物理 account>" -> 关联逻辑 id 列表
   // (回报广播用)。键必须带 venue: 同一物理账号的 um 与 spot 通道共用 account
   // 字符串, 只按账号广播会把 LINEAR 的 ACK/CANCELED/仓位推送发进 spot 通道

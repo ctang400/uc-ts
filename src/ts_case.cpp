@@ -409,8 +409,8 @@ void TsCase::init_order_channels() {
     ch->oms_header.vendor = (oms::Vendor)found_vendor;
     ch->oms_header.market = (oms::Market)found_market;
     string_to_char_array(real, ch->oms_header.account_id);
-    // 下单通道: 币安合约可由 [client] binance_um_send_via_http 切到 HTTP(REST),
-    // 默认 false 走 ws-api; 其它 venue(币安现货 / bitget / okx ...)下单一律
+    // 下单通道: 币安合约由 [client] binance_um_send_via_http 决定走 HTTP(REST,
+    // 默认 true)还是 ws-api; 其它 venue(币安现货 / bitget / okx ...)下单一律
     // ws-api(pandora 默认, header transport_protocol=DEFAULT)。撤单一律 ws-api
     // —— pandora 的 OrderManager::cancelOrder(oid) 自建 header, 用它自己的
     // 默认 transport(DEFAULT=WS), 与这里下单用的通道无关, 所以不用单独设置。
@@ -505,9 +505,9 @@ void TsCase::load_account_map(const ConfigFileParser &parser) {
   }
   INFO("account_ids: [{}]", fmt::format("{}", fmt::join(served_account_ids_, ",")));
 
-  // [client] binance_um_send_via_http: 可选键, 缺省 false(ws-api 下单)。
+  // [client] binance_um_send_via_http: 可选键, 缺省 true(HTTP 下单)。
   binance_um_send_via_http_ =
-      parser.get<bool>("client", "binance_um_send_via_http", false);
+      parser.get<bool>("client", "binance_um_send_via_http", true);
   INFO("binance_um_send_via_http: {}", binance_um_send_via_http_);
 }
 
