@@ -685,10 +685,14 @@ void TsCase::onOrderRejected(const oms::ResponseHeader &header,
           account_str(header), msg.client_order_id, msg.internal_error_code,
           msg.exchange_error_code, msg.internal_error_msg,
           msg.exchange_error_msg);
-    if (msg.internal_error_code == -3006 || msg.exchange_error_code == -2019)
-      // pandora OMS_ERRNO_BALANCE_NOT_ENOUGH / binance "Margin is insufficient":
-      // 保证金不足。策略侧据此退避, 不要 ms 级重发(jp003 strat008 20260914
-      // 一秒 1625 次拒单重试)。
+    if (msg.internal_error_code == -3006 || msg.exchange_error_code == -2019 ||
+        (msg.exchange_error_code == -2010 &&
+         strstr(msg.exchange_error_msg, "insufficient balance") != nullptr))
+      // pandora OMS_ERRNO_BALANCE_NOT_ENOUGH / binance 合约 -2019 "Margin is
+      // insufficient" / 币安现货 -2010 "Account has insufficient balance"(现货
+      // -2010 还用于 LIMIT_MAKER 被吃, 须按 msg 区分): 资金不足。策略侧据此退避,
+      // 不要 ms 级重发(jp003 strat008 20260914 一秒 1625 次; jp002 strat00102
+      // 20261009 现货 USDT 不够第 5 档买单, 40s 内 491 次)。
       rej.reason = enums::ErrorCode::MKT_REJECT_INSUFFICIENT_MARGIN;
     else if (msg.exchange_error_code == -1008)
       rej.reason = enums::ErrorCode::MKT_REJECT_MARKET_DOWN;
