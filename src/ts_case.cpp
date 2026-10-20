@@ -10,7 +10,6 @@
 #include "utils/config_helper.h"
 #include "utils/misc.h"
 #include <algorithm>
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
@@ -246,13 +245,12 @@ inline void TsCase::onTrade(const MD::Trade &trade) {
   {
     const auto *rule = uni_.symbol_rule(msg_.cid);
     if (static_cast<double>(trade.price) < rule->half_price_tick ||
-        static_cast<double>(trade.quantity) * qty_mult_[msg_.cid] <
-            rule->half_size_tick)
+        static_cast<double>(trade.quantity) < rule->half_size_tick)
       return;
   }
   msg_.type = enums::EventType::TRADE;
   msg_.price = static_cast<double>(trade.price);
-  msg_.qty = static_cast<double>(trade.quantity) * qty_mult_[msg_.cid];
+  msg_.qty = static_cast<double>(trade.quantity);
   msg_.side = (enums::Side::Enum)trade.side;
   msg_.local_time = Timestamp(trade.localTimestamp);
   msg_.exchange_time = Timestamp(trade.exchangeTimestamp);
@@ -273,7 +271,7 @@ inline void TsCase::onOrderbook(const MD::Orderbook &orderbook) {
   msg_.side = enums::Side::BUY;
   for (const auto &s : orderbook.bids) {
     msg_.price = static_cast<double>(s.first);
-    msg_.qty = static_cast<double>(s.second) * qty_mult_[msg_.cid];
+    msg_.qty = static_cast<double>(s.second);
     msg_.is_packet_end =
         (idx == orderbook.bids.size() - 1 && orderbook.asks.empty());
     publish(msg_);
@@ -283,7 +281,7 @@ inline void TsCase::onOrderbook(const MD::Orderbook &orderbook) {
   msg_.side = enums::Side::SELL;
   for (const auto &s : orderbook.asks) {
     msg_.price = static_cast<double>(s.first);
-    msg_.qty = static_cast<double>(s.second) * qty_mult_[msg_.cid];
+    msg_.qty = static_cast<double>(s.second);
     msg_.is_packet_end = (idx == orderbook.asks.size() - 1);
     publish(msg_);
     idx++;
@@ -299,12 +297,12 @@ inline void TsCase::onBookTicker(const MD::BookTicker &book_ticker) {
   msg_.local_time = Timestamp(book_ticker.localTimestamp);
   msg_.exchange_time = Timestamp(book_ticker.exchangeTimestamp);
   msg_.price = static_cast<double>(book_ticker.bidPrice);
-  msg_.qty = static_cast<double>(book_ticker.bidQuantity) * qty_mult_[msg_.cid];
+  msg_.qty = static_cast<double>(book_ticker.bidQuantity);
   msg_.is_packet_end = false;
   msg_.side = enums::Side::BUY;
   publish(msg_);
   msg_.price = static_cast<double>(book_ticker.askPrice);
-  msg_.qty = static_cast<double>(book_ticker.askQuantity) * qty_mult_[msg_.cid];
+  msg_.qty = static_cast<double>(book_ticker.askQuantity);
   msg_.is_packet_end = true;
   msg_.side = enums::Side::SELL;
   publish(msg_);
@@ -352,30 +350,8 @@ void TsCase::on_timer(const Timestamp now) {
 // 下单通道
 // ---------------------------------------------------------------------------
 
-// OKX 永续合约面值 ctVal(币/张), 来自 OKX instruments API(2026-10-20 核对:
-// SNDK 1, BTC 0.01, ETH 0.1)。hft 侧 SymbolRule / gexiao 数据 / 模型都按币计,
-// OKX 永续的行情、下单、回报、仓位却按张, ucts 在这里统一换算。新 OKX 永续上线前
-// 必须在表里登记, 否则 TW 拒绝启动 —— 漏登会让数量错 10~100 倍。
-double TsCase::okx_perp_ct_val(const SymbolRuleExt *rule) {
-  if (rule->er.exchange != enums::Exchange::OKX ||
-      rule->er.contract_type != enums::ContractType::PERP)
-    return 1.0;
-  static const std::unordered_map<std::string, double> ct_val = {
-      {"OKX_PERP_SNDK_USDT", 1.0},
-      {"OKX_PERP_BTC_USDT", 0.01},
-      {"OKX_PERP_ETH_USDT", 0.1},
-  };
-  const auto it = ct_val.find(rule->symbol_name);
-  if (it == ct_val.end())
-    TW("symbol:{} OKX 永续缺 ctVal(张->币)登记, 见 okx_perp_ct_val",
-       rule->symbol_name);
-  return it->second;
-}
-
-double TsCase::qty_mult_of_sid(uint64_t sid) const {
-  const auto *rule = uni_.symbol_rule_from_sid(sid);
-  return rule == NULL ? 1.0 : qty_mult_[rule->cid];
-}
+// 数量一律用交易所原始单位透传(OKX 永续为张, 其余为币), ucts 不做张<->币换算:
+// hft 侧 SymbolRule.size_tick 按原始单位, 金额统计乘 SymbolRule.contract_size。
 
 void TsCase::init_order_channels() {
   // 每个 symbol 预生成 oms 交易 symbol 名, 格式与
@@ -386,12 +362,11 @@ void TsCase::init_order_channels() {
                        enums::Asset::Enum_Name(rule->base);
     std::transform(name.begin(), name.end(), name.begin(), ::tolower);
     oms_symbol_names_.push_back(name);
-    qty_mult_.push_back(okx_perp_ct_val(rule));
     const auto [md_vendor, md_market] = md_venue(rule);
     oms_symbol_to_sid_[fmt::format("{}:{}:{}", (int)md_vendor, (int)md_market,
                                    name)] = rule->sid;
-    INFO("sid:{} cid:{} {} oms symbol:{} qty_mult:{}", rule->sid, cid,
-         rule->symbol_name, name, qty_mult_.back());
+    INFO("sid:{} cid:{} {} oms symbol:{} contract_size:{}", rule->sid, cid,
+         rule->symbol_name, name, rule->contract_size);
   }
 
   validate_universe_in_cfg();
@@ -594,9 +569,7 @@ void TsCase::on_order_msg(OrderChannel &ch, const void *data) {
     oms_order.client_order_id = req->oid;
     string_to_char_array(oms_symbol_names_[rule->cid], oms_order.symbol);
     oms_order.price = req->price;
-    // 策略按币下单; OKX 永续交易所按张, 除以 ctVal(round 到 1e-8 去浮点尾差,
-    // 策略 size 是 size_tick=lotSz*ctVal 的整数倍, 换算后是 lotSz 的整数倍)
-    oms_order.qty = std::round(req->qty / qty_mult_[rule->cid] * 1e8) / 1e8;
+    oms_order.qty = req->qty;
     oms_order.side = (oms::Side)req->side;
     oms_order.type = oms::OrderType::LIMIT;
     oms_order.tif = req->order_type == enums::OrderType::GTX
@@ -699,12 +672,6 @@ void TsCase::onOrderFilled(const oms::ResponseHeader &header,
   const auto sit = oms_symbol_to_sid_.find(fmt::format(
       "{}:{}:{}", (int)header.vendor, (int)header.market, fsym));
   fill.sid = sit == oms_symbol_to_sid_.end() ? 1 : sit->second;
-  // OKX 永续回报按张, 换成币(找不到 sid 的单策略本就忽略, 不换算)
-  if (sit != oms_symbol_to_sid_.end()) {
-    const double m = qty_mult_of_sid(sit->second);
-    fill.filled_size *= m;
-    fill.filled *= m;
-  }
   broadcast_rsp(header,enums::EventType::FILL, &fill, sizeof(fill));
 }
 
@@ -758,8 +725,7 @@ void TsCase::onPositionUpdate(oms::PositionUpdate *resp) {
         "{}:{}:{}", (int)header.vendor, (int)header.market, sym));
     if (it == oms_symbol_to_sid_.end())
       continue;
-    const double pos = static_cast<double>(p.position_amt) *
-                       qty_mult_of_sid(it->second); // OKX 永续: 张 -> 币
+    const double pos = static_cast<double>(p.position_amt);
     shm::PositionUpdate pu = {it->second, pos};
     broadcast_rsp(header, enums::EventType::POSITION_UPDATE, &pu, sizeof(pu));
     // 仓位推送频率很高(每笔成交/每次结算都推), 逐条打日志会淹没 ts.log;

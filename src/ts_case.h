@@ -166,11 +166,6 @@ private:
     return std::to_string(vendor) + ":" + std::to_string(market) + ":" + real;
   }
   std::vector<std::string> oms_symbol_names_; // 按 cid, "btc-usdt" 形式
-  // 按 cid 的数量换算: 交易所/oms 数量 × qty_mult_[cid] = 策略(hft)口径数量(币)。
-  // OKX 永续的行情/下单/回报/仓位都按"张"计, 乘合约面值 ctVal 换成币; 其余 venue 为 1。
-  std::vector<double> qty_mult_;
-  double qty_mult_of_sid(uint64_t sid) const;
-  static double okx_perp_ct_val(const SymbolRuleExt *rule);
   // 反查表: "<vendor>:<market>:<oms symbol>" -> sid, 供 onPositionUpdate 把
   // 交易所 symbol 翻译回 shm sid。key 必须带 venue —— 同一交易对的 PERP 与
   // SPOT 的 oms 名相同(如 eth-usdt), 只按名字会互相覆盖(strat004 事故)。
