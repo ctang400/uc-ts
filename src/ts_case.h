@@ -21,6 +21,7 @@
 #include <common/ShmMessage.h>
 #include <common/Typedef.h>
 #include <common/Universe.h>
+#include <array>
 #include <map>
 #include <string>
 #include <vector>
@@ -111,6 +112,11 @@ private:
   void write_quote(size_t cid, uint8_t type, double price, double qty,
                    uint8_t side, bool is_packet_end, int64_t exchange_time);
   void send_snapshots(const Timestamp now);
+  // md 断流检测(2026-10-22): pandora 的 bitget 行情连接断了不报错也不重连
+  // (1021 一天 4 次, 最长 5.5h), 策略按冻结价格空转。按 cid × 订阅流记录
+  // 最近一次回调的本机时刻, on_timer 每 10s 检查, 超过 10s 无数据 ERROR。
+  enum MdStream : size_t { MD_TRADE = 0, MD_ORDERBOOK, MD_BOOKTICKER, MD_NSTREAM };
+  void check_md_staleness(const Timestamp now);
 
   Universe uni_;
   LiveTimer<this_type> live_timer_;
@@ -119,6 +125,9 @@ private:
   std::vector<LevelBook *> books_; // 本地簿: 新策略上线时重放 SNAPSHOT
   Timestamp snapshot_due_;         // 非零 = 已排期, 到下一整秒发送
   char send_buf_[SHM_ALIGN_SIZE] = {0};
+  // 按 cid: 各订阅流最近一次收到回调的本机时刻(init 时置为启动时刻)
+  std::vector<std::array<Timestamp, MD_NSTREAM>> md_last_recv_;
+  Timestamp md_check_next_; // 下一次断流检查时刻(每 10s)
 
 public:
   // ---- 下单通道: 每账户 src(reader, 策略->ucts) + rsp(writer, ucts->策略) ----

@@ -56,6 +56,9 @@ void TsCase::init(const ConfigFileParser &parser) {
     writers_[cid]->connect();
     books_.push_back(new LevelBook(cid, uni_));
   }
+  // 断流检测起点 = 启动时刻: 启动后某一路始终无数据, 10s 后同样报出
+  md_last_recv_.assign(uni_.num_symbols(), {now, now, now});
+  md_check_next_ = now + Duration::from_sec(10);
 
   load_account_map(parser);
   init_order_channels();
@@ -238,6 +241,7 @@ inline void TsCase::onTrade(const MD::Trade &trade) {
       uni_.cid(translate_symbol_name(trade.vendor, trade.market, trade.symbol));
   if (msg_.cid == Universe::INVALID_CID)
     return;
+  md_last_recv_[msg_.cid][MD_TRADE] = Timestamp::now();
   // 不按 r1(成交类型)过滤(RPI 等也是真实市场成交, 且模型/sim 数据不区分);
   // 只按合法性静默丢弃 price/qty 非正的 print(半 tick 判断, 浮点不与 0 直接比;
   // 实盘 feed 的非常规 print 带 price=0, 会污染标记价与 trade 信号) ——
@@ -263,6 +267,7 @@ inline void TsCase::onOrderbook(const MD::Orderbook &orderbook) {
                                             orderbook.symbol));
   if (msg_.cid == Universe::INVALID_CID)
     return;
+  md_last_recv_[msg_.cid][MD_ORDERBOOK] = Timestamp::now();
   size_t idx = 0;
   msg_.type = orderbook.isSnapshot ? enums::EventType::SNAPSHOT
                                    : enums::EventType::DIFF;
@@ -293,6 +298,7 @@ inline void TsCase::onBookTicker(const MD::BookTicker &book_ticker) {
       book_ticker.vendor, book_ticker.market, book_ticker.symbol));
   if (msg_.cid == Universe::INVALID_CID)
     return;
+  md_last_recv_[msg_.cid][MD_BOOKTICKER] = Timestamp::now();
   msg_.type = enums::EventType::BBO;
   msg_.local_time = Timestamp(book_ticker.localTimestamp);
   msg_.exchange_time = Timestamp(book_ticker.exchangeTimestamp);
@@ -343,6 +349,28 @@ void TsCase::on_timer(const Timestamp now) {
   if (snapshot_due_ != Timestamp() && now >= snapshot_due_) {
     snapshot_due_ = Timestamp();
     send_snapshots(now);
+  }
+  if (now >= md_check_next_) {
+    md_check_next_ = now + Duration::from_sec(10);
+    check_md_staleness(now);
+  }
+}
+
+// 每 10s: 任一 symbol 的任一订阅流超过 10s 没有回调 -> ERROR(持续断流则每 10s
+// 报一次, 时长递增)。只报警不自动重订阅 —— 恢复仍需重启 ucts。
+void TsCase::check_md_staleness(const Timestamp now) {
+  static const char *kStreamName[MD_NSTREAM] = {"trade", "orderbook",
+                                                "bookticker"};
+  const Duration stale = Duration::from_sec(10);
+  for (size_t cid = 0; cid < uni_.num_symbols(); cid++) {
+    for (size_t k = 0; k < MD_NSTREAM; k++) {
+      const Timestamp last = md_last_recv_[cid][k];
+      if (now - last > stale)
+        ERROR("md stream stale: symbol:{} stream:{} no data for {:.1f}s "
+              "(last recv {})",
+              uni_.symbol_rule(cid)->symbol_name, kStreamName[k],
+              (now - last).nsec() / 1e9, last.to_date_time());
+    }
   }
 }
 
