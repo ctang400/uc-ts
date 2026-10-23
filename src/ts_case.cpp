@@ -711,10 +711,14 @@ void TsCase::onOrderRejected(const oms::ResponseHeader &header,
   shm::OrderReject rej = {msg.client_order_id, enums::ErrorCode::MKT_REJECT,
                           rsp_us(header)};
   // GTX post-only 被吃, 预期行为不打日志。优先用 pandora 的内部统一码
-  // OMS_ERRNO_POST_ONLY_REJECT(-3010, 交易所无关: 合约 -5022 / 现货 LIMIT_MAKER
-  // -2010 都归到它); 保留 -5022 兼容未映射到内部码的旧版 pandora。
+  // OMS_ERRNO_POST_ONLY_REJECT(-3010); 保留 -5022(合约)兼容未映射到内部码的
+  // 旧版 pandora。现货 LIMIT_MAKER 被吃是 -2010 "Order would immediately match
+  // and take.", 当前 pandora 把它归成通用 -4000 而非 -3010(jp001 001 现货
+  // 20261023 实测), 须按 msg 识别 —— 现货 -2010 也用于余额不足, 不能只看码。
   if (msg.internal_error_code == oms::OMS_ERRNO_POST_ONLY_REJECT ||
-      msg.exchange_error_code == -5022)
+      msg.exchange_error_code == -5022 ||
+      (msg.exchange_error_code == -2010 &&
+       strstr(msg.exchange_error_msg, "immediately match") != nullptr))
     rej.reason = enums::ErrorCode::MKT_REJECT_FAIL_EXECUTED_AS_MAKER;
   else {
     ERROR("account:{} new order[{}] reject: internal ec:{} exchange ec:{} "
