@@ -114,7 +114,7 @@ private:
   void send_snapshots(const Timestamp now);
   // md 断流检测(2026-10-22): pandora 的 bitget 行情连接断了不报错也不重连
   // (1021 一天 4 次, 最长 5.5h), 策略按冻结价格空转。按 cid × 订阅流记录
-  // 最近一次回调的本机时刻, on_timer 每 10s 检查, 超过 10s 无数据 ERROR。
+  // 最近一次回调的本机时刻, on_timer 每 10s 检查, 超过 30s 无数据 ERROR。
   enum MdStream : size_t { MD_TRADE = 0, MD_ORDERBOOK, MD_BOOKTICKER, MD_NSTREAM };
   void check_md_staleness(const Timestamp now);
 

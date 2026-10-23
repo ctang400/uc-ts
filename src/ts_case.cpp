@@ -56,7 +56,7 @@ void TsCase::init(const ConfigFileParser &parser) {
     writers_[cid]->connect();
     books_.push_back(new LevelBook(cid, uni_));
   }
-  // 断流检测起点 = 启动时刻: 启动后某一路始终无数据, 10s 后同样报出
+  // 断流检测起点 = 启动时刻: 启动后某一路始终无数据, 30s 后同样报出
   md_last_recv_.assign(uni_.num_symbols(), {now, now, now});
   md_check_next_ = now + Duration::from_sec(10);
 
@@ -356,12 +356,12 @@ void TsCase::on_timer(const Timestamp now) {
   }
 }
 
-// 每 10s: 任一 symbol 的任一订阅流超过 10s 没有回调 -> ERROR(持续断流则每 10s
+// 每 10s: 任一 symbol 的任一订阅流超过 30s 没有回调 -> ERROR(持续断流则每 10s
 // 报一次, 时长递增)。只报警不自动重订阅 —— 恢复仍需重启 ucts。
 void TsCase::check_md_staleness(const Timestamp now) {
   static const char *kStreamName[MD_NSTREAM] = {"trade", "orderbook",
                                                 "bookticker"};
-  const Duration stale = Duration::from_sec(10);
+  const Duration stale = Duration::from_sec(30); // 10s 误报太多(1022 改 30s)
   for (size_t cid = 0; cid < uni_.num_symbols(); cid++) {
     for (size_t k = 0; k < MD_NSTREAM; k++) {
       const Timestamp last = md_last_recv_[cid][k];
