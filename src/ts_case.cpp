@@ -378,8 +378,9 @@ void TsCase::check_md_staleness(const Timestamp now) {
 // 下单通道
 // ---------------------------------------------------------------------------
 
-// 数量一律用交易所原始单位透传(OKX 永续为张, 其余为币), ucts 不做张<->币换算:
-// hft 侧 SymbolRule.size_tick 按原始单位, 金额统计乘 SymbolRule.contract_size。
+// 数量原样透传, ucts 不做任何换算。数量一律按币(2026-10-27 起 OKX 永续也是):
+// pandora 对 OKX 永续的行情/下单/回报/仓位自行做张<->币换算, 对外只用币;
+// hft 侧 SymbolRule.size_tick 也按币(OKX = lotSz × ctVal), contract_size 均为 1。
 
 void TsCase::init_order_channels() {
   // 每个 symbol 预生成 oms 交易 symbol 名, 格式与
