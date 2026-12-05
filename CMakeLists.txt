@@ -132,3 +132,21 @@ target_link_directories(
 	quill::quill
 	protobuf::libprotobuf
  )
+
+# ---- OKX SBE trades 探针(hack 验证用, 不随 release 部署) ----
+add_executable(okx_sbe_probe ${CMAKE_CURRENT_LIST_DIR}/test/okx_sbe_probe.cpp)
+get_target_property(_ucts_inc ucts INCLUDE_DIRECTORIES)
+target_include_directories(okx_sbe_probe PRIVATE ${_ucts_inc})
+get_target_property(_ucts_ld ucts LINK_DIRECTORIES)
+target_link_directories(okx_sbe_probe PRIVATE ${_ucts_ld})
+get_target_property(_ucts_rp ucts BUILD_RPATH)
+set_target_properties(okx_sbe_probe PROPERTIES BUILD_RPATH "${_ucts_rp}")
+target_compile_definitions(okx_sbe_probe PRIVATE SPDLOG_FMT_EXTERNAL QUILL_FMT_EXTERNAL)
+target_link_libraries(okx_sbe_probe PRIVATE oms strat sim md utils exchange sessionbundle workflow config++ spdlog zstd fmt::fmt arrow parquet)
+
+add_executable(okx_profile_check ${CMAKE_CURRENT_LIST_DIR}/test/okx_profile_check.cpp)
+target_include_directories(okx_profile_check PRIVATE ${_ucts_inc})
+target_link_directories(okx_profile_check PRIVATE ${_ucts_ld})
+set_target_properties(okx_profile_check PROPERTIES BUILD_RPATH "${_ucts_rp}")
+target_compile_definitions(okx_profile_check PRIVATE SPDLOG_FMT_EXTERNAL QUILL_FMT_EXTERNAL)
+target_link_libraries(okx_profile_check PRIVATE oms strat sim md utils exchange sessionbundle workflow config++ spdlog zstd fmt::fmt arrow parquet)

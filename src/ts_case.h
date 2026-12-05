@@ -24,6 +24,8 @@
 #include <array>
 #include <map>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 class TsCase : public strat::StrategyBase {
@@ -78,6 +80,8 @@ public:
     live_timer_.poll();
     for (auto &[id, ch] : order_channels_)
       ch->src_reader.poll();
+    if (okx_agent_)
+      poll_okx_sbe_trades();
   }
   void on_timer(const Timestamp now);
 
@@ -180,4 +184,24 @@ private:
   // SPOT 的 oms 名相同(如 eth-usdt), 只按名字会互相覆盖(strat004 事故)。
   std::map<std::string, uint64_t> oms_symbol_to_sid_;
   char rsp_buf_[SHM_ALIGN_SIZE] = {0};
+
+  // ---- HACK(2026-12-05): OKX 永续成交改收 SBE trades(合并版) ----
+  // pandora md 层把 OKX 的 trade 主题写死成 JSON trades-all(逐笔, business 线路,
+  // 比盘口晚 ~2ms 且粒度与 gexiao 录制/训练数据不同)。[client] okx_sbe_trades=true
+  // 时: 不再向 md 层订阅 OKX PERP 的 trade, 改由本进程自建一个交易所层 Agent,
+  // 连 /ws/v5/public-sbe 订 trades(每个吃单每个成交价一条, 带 count), 解码
+  // TradesChannelEvent(template 1005) 后按 TRADE 写 shm。缺省 false = 旧行为。
+  bool okx_sbe_trades_ = false;
+  Exchange::Agent *okx_agent_ = nullptr;
+  Exchange::SessionId okx_sbe_sid_ = 0;
+  std::thread okx_w1_, okx_w2_; // Agent 的两个 worker 循环(join_worker1/2 即循环本体)
+  struct OkxSbeSym {
+    size_t cid;
+    double ct_val; // 张 -> 币
+  };
+  std::unordered_map<int64_t, OkxSbeSym> okx_code2sym_; // instIdCode -> cid
+  uint64_t okx_sbe_ntrade_ = 0, okx_sbe_nmatch_ = 0;
+  void init_okx_sbe_trades();
+  void poll_okx_sbe_trades();
+  void subscribe_okx_sbe_trades();
 };

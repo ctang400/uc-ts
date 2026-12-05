@@ -63,6 +63,12 @@ void TsCase::init(const ConfigFileParser &parser) {
   load_account_map(parser);
   init_order_channels();
 
+  // HACK: OKX 永续成交走自建 SBE trades(见 ts_case.h), 必须在 md 订阅之前定
+  okx_sbe_trades_ = parser.get<bool>("client", "okx_sbe_trades", false);
+  INFO("okx_sbe_trades:{}", okx_sbe_trades_);
+  if (okx_sbe_trades_)
+    init_okx_sbe_trades();
+
   // md 订阅由 universe 驱动(subscribeMd), 不再依赖 cfg 的静态 symbols 列表
   subscribe_md_from_universe();
 
@@ -105,6 +111,14 @@ void TsCase::subscribe_md_from_universe() {
     const auto *rule = uni_.symbol_rule(cid);
     const auto [vendor, market] = md_venue(rule);
     for (const auto &[topic, topic_name] : kTopics) {
+      // HACK: 该 symbol 的成交已由自建 SBE trades 提供, 不再订 md 层的 trades-all
+      if (topic == MD::TopicType::Trade && okx_sbe_trades_ &&
+          vendor == Exchange::Vendor::OKX &&
+          market == Exchange::Market::LINEAR) {
+        INFO("subscribeMd {} skip trade topic (okx_sbe_trades)",
+             oms_symbol_names_[cid]);
+        continue;
+      }
       const auto tid =
           subscribeMd(vendor, market, topic, oms_symbol_names_[cid]);
       if (!tid)
@@ -371,6 +385,164 @@ void TsCase::check_md_staleness(const Timestamp now) {
               uni_.symbol_rule(cid)->symbol_name, kStreamName[k],
               (now - last).nsec() / 1e9, last.to_date_time());
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// HACK: OKX SBE trades(合并版成交), 说明见 ts_case.h
+// ---------------------------------------------------------------------------
+namespace {
+#pragma pack(push, 1)
+struct OkxSbeHeader {
+  uint16_t blockLength, templateId, schemaId, version;
+};
+// okx_sbe_1_0.xml TradesChannelEvent id=1005
+struct OkxSbeTrade {
+  int64_t instIdCode, tsUs, outTime, seqId, pxMantissa, szMantissa, tradeId;
+  int16_t count;
+  int8_t side; // sideEnum: 0 SELL, 1 BUY (吃单方向)
+  int8_t pxExponent, szExponent;
+  int8_t source;
+};
+#pragma pack(pop)
+inline double okx_pow10(int e) {
+  static const double tbl[] = {1e-12, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6,
+                               1e-5,  1e-4,  1e-3,  1e-2, 1e-1, 1e0,  1e1,
+                               1e2,   1e3,   1e4,   1e5,  1e6,  1e7,  1e8};
+  if (e < -12 || e > 8)
+    TW("okx sbe exponent out of range:{}", e);
+  return tbl[e + 12];
+}
+} // namespace
+
+void TsCase::init_okx_sbe_trades() {
+  // 线路与凭据取 cfg 里 OKX LINEAR venue(与 md/oms 同一 venue); 凭据不打日志。
+  // 实测(1205, colo)public-sbe 的 trades 不登录即可订阅, 凭据只是接口必填。
+  std::string key, secret, pass;
+  int line = 0;
+  bool found = false;
+  const auto &venues =
+      utils::ConfigHelper::getInstance()->getSetting("prod.venues");
+  for (int i = 0; i < venues.getLength() && !found; i++) {
+    const int vendor = venues[i]["vendor"];
+    const int market = venues[i]["market"];
+    if (vendor != (int)Exchange::Vendor::OKX ||
+        market != (int)Exchange::Market::LINEAR)
+      continue;
+    venues[i].lookupValue("line", line);
+    const auto &accounts = venues[i]["accounts"];
+    if (accounts.getLength() > 0) {
+      accounts[0].lookupValue("api_key", key);
+      accounts[0].lookupValue("api_secret", secret);
+      accounts[0].lookupValue("passphrase", pass);
+    }
+    found = true;
+  }
+  if (!found)
+    TW("okx_sbe_trades=true but no OKX LINEAR venue in prod.venues");
+
+  const auto &profile =
+      getProfiles()->get(Exchange::Vendor::OKX, Exchange::Market::LINEAR);
+  for (size_t cid = 0; cid < uni_.num_symbols(); cid++) {
+    const auto *rule = uni_.symbol_rule(cid);
+    const auto [vendor, market] = md_venue(rule);
+    if (vendor != Exchange::Vendor::OKX || market != Exchange::Market::LINEAR)
+      continue;
+    const auto &info = profile.getSymbolInfo(oms_symbol_names_[cid]);
+    const double ct_val = static_cast<double>(info.quanto_multiplier);
+    if (info.inst_id_code <= 0 || !(ct_val > 0))
+      TW("okx sbe trades: bad profile for {} inst_id_code:{} ct_val:{}",
+         rule->symbol_name, info.inst_id_code, ct_val);
+    okx_code2sym_[info.inst_id_code] = {cid, ct_val};
+    INFO("okx sbe trades: {} instIdCode:{} ct_val:{} size_tick:{}",
+         rule->symbol_name, info.inst_id_code, ct_val, rule->size_tick);
+  }
+  if (okx_code2sym_.empty()) {
+    INFO("okx sbe trades: no OKX PERP symbol in universe, skip");
+    return;
+  }
+
+  okx_agent_ = new Exchange::Agent(*getProfiles());
+  okx_w1_ = std::thread([this] { okx_agent_->join_worker1(); });
+  okx_w2_ = std::thread([this] { okx_agent_->join_worker2(); });
+  Exchange::Okx::LineConfig lc;
+  lc.type = line == 1 ? Exchange::Okx::LineConfig::Type::Colo
+                      : Exchange::Okx::LineConfig::Type::Normal;
+  okx_sbe_sid_ = okx_agent_->okx_new_sbe_stream(lc, key, secret, pass);
+  INFO("okx sbe trades: stream created sid:{} line:{} symbols:{}",
+       (size_t)okx_sbe_sid_, line, okx_code2sym_.size());
+}
+
+void TsCase::subscribe_okx_sbe_trades() {
+  size_t i = 0;
+  for (const auto &[code, sym] : okx_code2sym_) {
+    Exchange::Okx::SBE::Subscribe::Req req;
+    req.customReqId = 9000 + (i++);
+    req.channel = "trades";
+    req.instIdCode = code;
+    okx_agent_->send(okx_sbe_sid_, req);
+    INFO("okx sbe trades: subscribe trades instIdCode:{} ({})", code,
+         uni_.symbol_rule(sym.cid)->symbol_name);
+  }
+}
+
+void TsCase::poll_okx_sbe_trades() {
+  Exchange::Event ev;
+  for (int n = 0; n < 64 && okx_agent_->recv(ev); n++) {
+    switch (ev.type) {
+    case Exchange::Event::Type::Okx_SBE_Push: {
+      const auto *p = (const Exchange::Okx::SBE::Push *)ev.data;
+      if (p->len < sizeof(OkxSbeHeader) + sizeof(OkxSbeTrade))
+        break;
+      OkxSbeHeader h;
+      memcpy(&h, p->buf, sizeof(h));
+      if (h.templateId != 1005)
+        break;
+      OkxSbeTrade t;
+      memcpy(&t, p->buf + sizeof(h), sizeof(t));
+      const auto it = okx_code2sym_.find(t.instIdCode);
+      if (it == okx_code2sym_.end())
+        break;
+      const size_t cid = it->second.cid;
+      const Timestamp now = Timestamp::now();
+      md_last_recv_[cid][MD_TRADE] = now;
+      const double px = t.pxMantissa * okx_pow10(t.pxExponent);
+      const double qty =
+          t.szMantissa * okx_pow10(t.szExponent) * it->second.ct_val;
+      const auto *rule = uni_.symbol_rule(cid);
+      // 与 onTrade 相同的合法性过滤
+      if (px < rule->half_price_tick || qty < rule->half_size_tick)
+        break;
+      okx_sbe_ntrade_++;
+      okx_sbe_nmatch_ += t.count;
+      msg_.cid = cid;
+      msg_.type = enums::EventType::TRADE;
+      msg_.price = px;
+      msg_.qty = qty;
+      msg_.side = t.side == 1 ? enums::Side::BUY : enums::Side::SELL;
+      msg_.local_time = now;
+      msg_.exchange_time = Timestamp(t.tsUs * 1000);
+      msg_.is_packet_end = true;
+      publish(msg_);
+    } break;
+    case Exchange::Event::Type::Session_Connected:
+      INFO("okx sbe trades: session connected sid:{}", (size_t)ev.sessionId);
+      subscribe_okx_sbe_trades();
+      break;
+    case Exchange::Event::Type::Session_Disconnected:
+      ERROR("okx sbe trades: session disconnected sid:{}, reconnecting",
+            (size_t)ev.sessionId);
+      okx_agent_->reconnect_session(ev.sessionId);
+      break;
+    case Exchange::Event::Type::Okx_Error: {
+      const auto *e = (const Exchange::Okx::Error *)ev.data;
+      ERROR("okx sbe trades: error code:{} msg:{}", e->code, e->msg);
+    } break;
+    default:
+      INFO("okx sbe trades: event type:{}", (int)ev.type);
+      break;
+    }
+    okx_agent_->free(ev);
   }
 }
 
